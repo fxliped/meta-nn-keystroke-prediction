@@ -39,7 +39,14 @@ class CharacterErrorRates(Metric):
     def update(self, prediction: LabelData, target: LabelData) -> None:
         # Use Levenshtein.editops rather than Levenshtein.distance to
         # break down errors into insertions, deletions and substitutions.
-        editops = Levenshtein.editops(prediction.text, target.text)
+        #
+        # NOTE: editops(source, dest) lists the edits that turn source into
+        # dest. The original code passed (prediction, target), which labels
+        # spurious predicted characters as "delete" and missed characters as
+        # "insert" -- i.e. IER and DER were swapped. Passing (target,
+        # prediction) makes "insert" = model inserted an extra character and
+        # "delete" = model dropped a character. CER is unaffected.
+        editops = Levenshtein.editops(target.text, prediction.text)
         edits = Counter(op for op, _, _ in editops)
 
         # Update running counts
