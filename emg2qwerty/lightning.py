@@ -42,9 +42,16 @@ class WindowedEMGDataModule(pl.LightningDataModule):
         train_transform: Transform[np.ndarray, torch.Tensor],
         val_transform: Transform[np.ndarray, torch.Tensor],
         test_transform: Transform[np.ndarray, torch.Tensor],
+        test_window_length: int | None = None,
     ) -> None:
         super().__init__()
 
+        # By default the test session is fed whole (no windowing). Setting
+        # ``test_window_length`` evaluates test on fixed windows instead (same
+        # windowing/padding as validation) -- used to measure how much each
+        # architecture suffers from the train (~5 s) vs. test (~18 min)
+        # sequence-length mismatch.
+        self.test_window_length = test_window_length
         self.window_length = window_length
         self.padding = padding
 
@@ -90,9 +97,10 @@ class WindowedEMGDataModule(pl.LightningDataModule):
                     hdf5_path,
                     transform=self.test_transform,
                     # Feed the entire session at once without windowing/padding
-                    # at test time for more realism
-                    window_length=None,
-                    padding=(0, 0),
+                    # at test time for more realism (unless test_window_length
+                    # is set, see __init__)
+                    window_length=self.test_window_length,
+                    padding=(0, 0) if self.test_window_length is None else self.padding,
                     jitter=False,
                 )
                 for hdf5_path in self.test_sessions
@@ -128,7 +136,7 @@ class WindowedEMGDataModule(pl.LightningDataModule):
         # in test scores.
         return DataLoader(
             self.test_dataset,
-            batch_size=1,
+            batch_size=1 if self.test_window_length is None else self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
             collate_fn=WindowedEMGDataset.collate,
@@ -197,6 +205,13 @@ class TDSConvCTCModule(pl.LightningModule):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.model(inputs)
 
+    def _emissions(
+        self, inputs: torch.Tensor, input_lengths: torch.Tensor
+    ) -> torch.Tensor:
+        # Baseline ignores lengths; subclasses with RNN/attention encoders use
+        # them to avoid reading padded frames.
+        return self.forward(inputs)
+
     def _step(
         self, phase: str, batch: dict[str, torch.Tensor], *args, **kwargs
     ) -> torch.Tensor:
@@ -206,7 +221,7 @@ class TDSConvCTCModule(pl.LightningModule):
         target_lengths = batch["target_lengths"]
         N = len(input_lengths)  # batch_size
 
-        emissions = self.forward(inputs)
+        emissions = self._emissions(inputs, input_lengths)
 
         # Shrink input lengths by an amount equivalent to the conv encoder's
         # temporal receptive field to compute output activation lengths for CTCLoss.
@@ -269,3 +284,70 @@ class TDSConvCTCModule(pl.LightningModule):
             optimizer_config=self.hparams.optimizer,
             lr_scheduler_config=self.hparams.lr_scheduler,
         )
+
+
+class EncoderCTCModule(TDSConvCTCModule):
+    """Same front end, CTC loss, decoding and metrics as the TDS baseline, but
+    with a swappable temporal encoder (``encoder`` config, e.g.
+    `emg2qwerty.modules.RNNEncoder`). Keeping everything except the encoder
+    fixed means CER differences are attributable to the encoder.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        mlp_features: Sequence[int],
+        encoder: DictConfig,
+        optimizer: DictConfig,
+        lr_scheduler: DictConfig,
+        decoder: DictConfig,
+    ) -> None:
+        # Skip TDSConvCTCModule.__init__ (which builds the TDS model) and go
+        # straight to LightningModule.__init__. Using super() (rather than
+        # calling pl.LightningModule.__init__ directly) matters: Lightning's
+        # save_hyperparameters() locates init args via the __class__ cell that
+        # only exists in methods that use super().
+        super(TDSConvCTCModule, self).__init__()
+        self.save_hyperparameters()
+
+        num_features = self.NUM_BANDS * mlp_features[-1]
+
+        # (T, N, bands=2, C=16, freq) -> (T, N, num_features)
+        self.front_end = nn.Sequential(
+            SpectrogramNorm(channels=self.NUM_BANDS * self.ELECTRODE_CHANNELS),
+            MultiBandRotationInvariantMLP(
+                in_features=in_features,
+                mlp_features=mlp_features,
+                num_bands=self.NUM_BANDS,
+            ),
+            nn.Flatten(start_dim=2),
+        )
+        # (T, N, num_features) -> (T', N, encoder.out_features)
+        self.encoder = instantiate(encoder, num_features=num_features)
+        # -> (T', N, num_classes)
+        self.classifier = nn.Sequential(
+            nn.Linear(self.encoder.out_features, charset().num_classes),
+            nn.LogSoftmax(dim=-1),
+        )
+
+        self.ctc_loss = nn.CTCLoss(blank=charset().null_class)
+        self.decoder = instantiate(decoder)
+        metrics = MetricCollection([CharacterErrorRates()])
+        self.metrics = nn.ModuleDict(
+            {
+                f"{phase}_metrics": metrics.clone(prefix=f"{phase}/")
+                for phase in ["train", "val", "test"]
+            }
+        )
+
+    def forward(
+        self, inputs: torch.Tensor, input_lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = self.front_end(inputs)
+        x = self.encoder(x, input_lengths)
+        return self.classifier(x)
+
+    def _emissions(
+        self, inputs: torch.Tensor, input_lengths: torch.Tensor
+    ) -> torch.Tensor:
+        return self.forward(inputs, input_lengths)
