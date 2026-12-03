@@ -243,3 +243,28 @@ class SpecAugment:
 
         # (..., C, freq, T) -> (T, ..., C, freq)
         return x.movedim(-1, 0)
+
+
+@dataclass
+class ElectrodeDropout:
+    """Randomly drops entire electrode channels, simulating poor electrode-skin
+    contact or a failed electrode (a common failure mode for wearable sEMG).
+
+    Applied to the log-spectrogram of shape (T, ..., C, freq): each electrode
+    channel is independently replaced with ``mask_value`` (whole time axis,
+    all frequencies) with probability ``p``. ``mask_value=0`` matches
+    SpecAugment's masking convention in the log domain.
+
+    Args:
+        p (float): Per-channel drop probability. (default: 0.1)
+        mask_value (float): Value assigned to dropped channels. (default: 0.)
+    """
+
+    p: float = 0.1
+    mask_value: float = 0.0
+
+    def __call__(self, specgram: torch.Tensor) -> torch.Tensor:
+        # Mask shape broadcasts over time and frequency: (1, ..., C, 1)
+        shape = (1, *specgram.shape[1:-1], 1)
+        drop = torch.rand(shape) < self.p
+        return specgram.masked_fill(drop, self.mask_value)
