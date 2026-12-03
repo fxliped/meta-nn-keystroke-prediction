@@ -14,7 +14,8 @@ module:
     dropout: 0.1
     pos_conv_kernel: 31
     max_chunk: 1000      # 8 s at 125 Hz
-    chunk_context: 250   # 2 s each side
+    chunk_context: 250   # 2 s each side (left only when causal)
+    causal: false        # true = GPT-style causal mask, streaming-compatible
 
 datamodule:
   _target_: emg2qwerty.lightning.WindowedEMGDataModule

@@ -3,7 +3,7 @@
 # (plus each run's results.json + per-epoch CSVs, no checkpoints) to this laptop.
 # Usage (from the repo root on Mac):  bash scripts/pull_results.sh
 set -e
-VM=emg-t4.us-west1-a.keystroke-prediction
+VM=emg-gpu.us-central1-a.keystroke-prediction
 cd "$(dirname "$0")/.."
 ssh "$VM" 'cd ~/emg2qwerty && ~/venv/bin/python scripts/make_paper_results.py'
 mkdir -p paper run_summaries

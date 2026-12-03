@@ -389,6 +389,13 @@ class TransformerEncoder(nn.Module):
     ``chunk_context`` frames of left/right context), keeping each chunk's
     centre.
 
+    With ``causal=True`` every frame attends only to itself and earlier frames
+    (upper-triangular attention mask, as in a GPT decoder), the positional
+    convolution is left-padded so it cannot see the future, and long inputs
+    are chunked with left context only. This gives a streaming-compatible
+    model whose context is *bounded* (at most ``max_chunk`` frames), in
+    contrast to a causal RNN whose state integrates the entire past.
+
     Args:
         num_features (int): Input feature size.
         d_model (int): Transformer width.
@@ -398,7 +405,9 @@ class TransformerEncoder(nn.Module):
         dropout (float): Dropout.
         pos_conv_kernel (int): Kernel of the depthwise positional convolution.
         max_chunk (int): Longest sequence processed in a single pass.
-        chunk_context (int): Context frames on each side of a chunk.
+        chunk_context (int): Context frames on each side of a chunk (left side
+            only when causal).
+        causal (bool): Restrict attention and positional conv to the past.
     """
 
     def __init__(
@@ -412,18 +421,22 @@ class TransformerEncoder(nn.Module):
         pos_conv_kernel: int = 31,
         max_chunk: int = 1000,
         chunk_context: int = 250,
+        causal: bool = False,
     ) -> None:
         super().__init__()
         assert max_chunk > 2 * chunk_context
         self.max_chunk = max_chunk
         self.chunk_context = chunk_context
+        self.causal = causal
+        self.pos_conv_kernel = pos_conv_kernel
 
         self.in_proj = nn.Linear(num_features, d_model)
         self.pos_conv = nn.Conv1d(
             d_model,
             d_model,
             kernel_size=pos_conv_kernel,
-            padding=pos_conv_kernel // 2,
+            # Causal: no built-in padding; left-pad by (kernel - 1) in _encode.
+            padding=0 if causal else pos_conv_kernel // 2,
             groups=d_model,
         )
         layer = nn.TransformerEncoderLayer(
@@ -444,9 +457,18 @@ class TransformerEncoder(nn.Module):
         self, x: torch.Tensor, pad_mask: torch.Tensor | None
     ) -> torch.Tensor:
         x = self.in_proj(x)  # (T, N, d_model)
-        pos = self.pos_conv(x.permute(1, 2, 0)).permute(2, 0, 1)
+        T = x.shape[0]
+        pos_in = x.permute(1, 2, 0)  # (N, d_model, T)
+        attn_mask = None
+        if self.causal:
+            pos_in = nn.functional.pad(pos_in, (self.pos_conv_kernel - 1, 0))
+            # True above the diagonal = "may not attend" (future frames).
+            attn_mask = torch.triu(
+                torch.ones(T, T, dtype=torch.bool, device=x.device), diagonal=1
+            )
+        pos = self.pos_conv(pos_in).permute(2, 0, 1)
         x = x + nn.functional.gelu(pos)
-        x = self.layers(x, src_key_padding_mask=pad_mask)
+        x = self.layers(x, mask=attn_mask, src_key_padding_mask=pad_mask)
         return self.norm(x)
 
     def forward(
@@ -463,11 +485,12 @@ class TransformerEncoder(nn.Module):
         # Chunked processing for long (full-session) inputs. Used at test time
         # with batch size 1, so no padding mask is needed.
         ctx = self.chunk_context
-        step = self.max_chunk - 2 * ctx
+        right_ctx = 0 if self.causal else ctx  # causal: never look ahead
+        step = self.max_chunk - ctx - right_ctx
         outputs = []
         for start in range(0, T, step):
             lo = max(0, start - ctx)
-            hi = min(T, start + step + ctx)
+            hi = min(T, start + step + right_ctx)
             out = self._encode(inputs[lo:hi], None)
             keep = min(step, T - start)
             outputs.append(out[start - lo : start - lo + keep])
