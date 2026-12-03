@@ -4,21 +4,23 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import logging
 import os
 import pprint
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import hydra
 import pytorch_lightning as pl
+from hydra.core.hydra_config import HydraConfig
 from hydra.utils import get_original_cwd, instantiate
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from emg2qwerty import transforms, utils
 from emg2qwerty.transforms import Transform
-
 
 log = logging.getLogger(__name__)
 
@@ -77,7 +79,11 @@ def main(config: DictConfig):
         config.datamodule,
         batch_size=config.batch_size,
         num_workers=config.num_workers,
-        train_sessions=_full_session_paths(config.dataset.train),
+        # For the data-efficiency study: optionally train on only the first k
+        # training sessions (nested subsets: 2 ⊂ 4 ⊂ 8 ⊂ 16). Val/test unchanged.
+        train_sessions=_full_session_paths(config.dataset.train)[
+            : config.get("num_train_sessions", None)
+        ],
         val_sessions=_full_session_paths(config.dataset.val),
         test_sessions=_full_session_paths(config.dataset.test),
         train_transform=_build_transform(config.transforms.train),
@@ -90,15 +96,33 @@ def main(config: DictConfig):
     callback_configs = config.get("callbacks", [])
     callbacks = [instantiate(cfg) for cfg in callback_configs]
 
+    # Hydra does not chdir into the run directory (hydra.job.chdir is unset),
+    # so resolve the run's output directory explicitly.
+    run_dir = Path(HydraConfig.get().runtime.output_dir)
+
+    # Loggers: TensorBoard for live monitoring, CSV for paper figures. Each
+    # (re)start of a run gets a new version_N folder, so resuming after a Spot
+    # VM preemption never overwrites earlier epochs' logs.
+    loggers = [
+        pl.loggers.TensorBoardLogger(save_dir=run_dir, name="tb"),
+        pl.loggers.CSVLogger(save_dir=run_dir, name="csv"),
+    ]
+
     # Initialize trainer
     trainer = pl.Trainer(
         **config.trainer,
         callbacks=callbacks,
+        logger=loggers,
     )
+
+    num_params = sum(p.numel() for p in module.parameters())
+    num_trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
+    log.info(f"Model parameters: {num_params:,} ({num_trainable:,} trainable)")
+    fit_start = time.time()
 
     if config.train:
         # Check if a past checkpoint exists to resume training from
-        checkpoint_dir = Path.cwd().joinpath("checkpoints")
+        checkpoint_dir = run_dir.joinpath("checkpoints")
         resume_from_checkpoint = utils.get_last_checkpoint(checkpoint_dir)
         if resume_from_checkpoint is not None:
             log.info(f"Resuming training from checkpoint {resume_from_checkpoint}")
@@ -120,8 +144,17 @@ def main(config: DictConfig):
         "val_metrics": val_metrics,
         "test_metrics": test_metrics,
         "best_checkpoint": trainer.checkpoint_callback.best_model_path,
+        "num_params": num_params,
+        "num_trainable_params": num_trainable,
+        "wall_time_sec": time.time() - fit_start,
+        "epochs_completed": trainer.current_epoch,
+        "overrides": list(HydraConfig.get().overrides.task),
     }
     pprint.pprint(results, sort_dicts=False)
+
+    # Machine-readable results for building the paper's potential tables.
+    with open(run_dir / "results.json", "w") as f:
+        json.dump(results, f, indent=2, default=str)
 
 
 if __name__ == "__main__":
