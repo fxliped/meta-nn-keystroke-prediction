@@ -1,0 +1,22 @@
+# @package _global_
+# Transformer encoder with convolutional positional embedding; long test
+# sessions are processed in overlapping chunks (see TransformerEncoder).
+module:
+  _target_: emg2qwerty.lightning.EncoderCTCModule
+  in_features: 528
+  mlp_features: [384]
+  encoder:
+    _target_: emg2qwerty.modules.TransformerEncoder
+    d_model: 256
+    nhead: 4
+    num_layers: 6
+    dim_feedforward: 1024
+    dropout: 0.1
+    pos_conv_kernel: 31
+    max_chunk: 1000      # 8 s at 125 Hz
+    chunk_context: 250   # 2 s each side
+
+datamodule:
+  _target_: emg2qwerty.lightning.WindowedEMGDataModule
+  window_length: 8000
+  padding: [1800, 200]

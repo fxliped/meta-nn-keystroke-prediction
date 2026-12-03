@@ -1,0 +1,19 @@
+# @package _global_
+# Recurrent encoder (GRU by default). Variants via overrides, e.g.:
+#   module.encoder.rnn_type=lstm   module.encoder.bidirectional=false
+module:
+  _target_: emg2qwerty.lightning.EncoderCTCModule
+  in_features: 528  # freq * channels = (n_fft // 2 + 1) * 16
+  mlp_features: [384]
+  encoder:
+    _target_: emg2qwerty.modules.RNNEncoder
+    rnn_type: gru
+    hidden_size: 288
+    num_layers: 3
+    bidirectional: true
+    dropout: 0.2
+
+datamodule:
+  _target_: emg2qwerty.lightning.WindowedEMGDataModule
+  window_length: 8000  # 4 sec windows for 2kHz EMG
+  padding: [1800, 200]  # 900ms past context, 100ms future context
