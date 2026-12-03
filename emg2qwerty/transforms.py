@@ -268,3 +268,59 @@ class ElectrodeDropout:
         shape = (1, *specgram.shape[1:-1], 1)
         drop = torch.rand(shape) < self.p
         return specgram.masked_fill(drop, self.mask_value)
+
+
+@dataclass
+class SensorReduction:
+    """Simulates a cheaper sensing setup on raw EMG of shape (T, bands, C),
+    for the channel-ablation and sampling-rate studies.
+
+    - ``channels_per_band < C``: keeps that many electrodes, evenly spaced
+      around each band, and zeroes the rest (a sparser band, same tensor shape).
+    - ``sample_rate < orig_sample_rate``: resamples down to ``sample_rate``
+      (with torchaudio's anti-aliasing low-pass filter) and back up, so the
+      signal only contains what a ``sample_rate`` Hz recording could capture
+      (content above ``sample_rate / 2`` is removed). The tensor keeps the
+      original rate so the spectrogram front end and model are unchanged.
+
+    Must be applied identically in train, val, and test (it models the
+    hardware, not an augmentation). Place it after band rotation: rotation
+    shifts the signal relative to the electrodes, and the mask models which
+    physical electrode positions exist.
+
+    Args:
+        channels_per_band (int): Electrodes kept per band. (default: 16)
+        sample_rate (int): Simulated sampling rate in Hz. (default: 2000)
+        orig_sample_rate (int): Recording sampling rate in Hz. (default: 2000)
+    """
+
+    channels_per_band: int = 16
+    sample_rate: int = 2000
+    orig_sample_rate: int = 2000
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        x = tensor
+        if self.sample_rate < self.orig_sample_rate:
+            T = x.shape[0]
+            y = x.movedim(0, -1).float()  # (bands, C, T)
+            y = torchaudio.functional.resample(
+                y, self.orig_sample_rate, self.sample_rate
+            )
+            y = torchaudio.functional.resample(
+                y, self.sample_rate, self.orig_sample_rate
+            )
+            if y.shape[-1] < T:  # rounding can lose a sample
+                y = torch.nn.functional.pad(y, (0, T - y.shape[-1]))
+            x = y[..., :T].movedim(-1, 0).to(tensor.dtype)
+
+        C = x.shape[-1]
+        if self.channels_per_band < C:
+            # Electrodes sit on a ring around the wrist, so space the kept ones
+            # evenly around the circle (e.g. k=2 -> [0, 8], opposite sides),
+            # not along a line (linspace would give [0, 15], which are adjacent).
+            k = self.channels_per_band
+            keep = torch.tensor([round(i * C / k) % C for i in range(k)])
+            mask = torch.zeros(C, dtype=x.dtype)
+            mask[keep] = 1
+            x = x * mask  # broadcasts over (T, bands, C)
+        return x
