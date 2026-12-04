@@ -251,6 +251,12 @@ class TDSConvCTCModule(pl.LightningModule):
             # Unpad targets (T, N) for batch entry
             target = LabelData.from_labels(targets[: target_lengths[i], i])
             metrics.update(prediction=predictions[i], target=target)
+            # Optional per-example record for error analysis (set by train.py).
+            prediction_log = getattr(self, "prediction_log", None)
+            if phase == "test" and prediction_log is not None:
+                prediction_log.append(
+                    {"target": target.text, "prediction": predictions[i].text}
+                )
 
         self.log(f"{phase}/loss", loss, batch_size=N, sync_dist=True)
         return loss

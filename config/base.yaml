@@ -16,6 +16,8 @@ checkpoint: null  # Optional path to checkpoint file
 num_train_sessions: null  # Use only the first k training sessions (null = all 16)
 test_max_chunk: null  # Eval only: Transformer chunk length in frames (125 frames = 1 s)
 test_chunk_context: null  # Eval only: Transformer chunk context in frames
+save_test_predictions: false  # Write test target/prediction text to test_predictions.json
+skip_validation: false  # Eval only: skip the validation pass (e.g. for slow beam search)
 monitor_metric: val/CER
 monitor_mode: min
 

@@ -153,8 +153,17 @@ def main(config: DictConfig):
 
     # Validate and test on the best checkpoint (if training), or on the
     # loaded `config.checkpoint` (otherwise)
-    val_metrics = trainer.validate(module, datamodule)
+    # skip_validation: test-only evaluation (e.g. slow beam-search decoding).
+    val_metrics = (
+        [{}] if config.get("skip_validation", False)
+        else trainer.validate(module, datamodule)
+    )
+    if config.get("save_test_predictions", False):
+        module.prediction_log = []
     test_metrics = trainer.test(module, datamodule)
+    if getattr(module, "prediction_log", None) is not None:
+        with open(run_dir / "test_predictions.json", "w") as f:
+            json.dump(module.prediction_log, f)
 
     results = {
         "val_metrics": val_metrics,
