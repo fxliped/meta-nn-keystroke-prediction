@@ -73,6 +73,22 @@ def main(config: DictConfig):
             decoder=config.decoder,
         )
 
+    # Optionally change a Transformer's chunked inference (in frames) for evaluation,
+    # e.g. to keep a causal model's attention span within the training window length.
+    chunk_overrides = {
+        "max_chunk": config.get("test_max_chunk"),
+        "chunk_context": config.get("test_chunk_context"),
+    }
+    for attr, value in chunk_overrides.items():
+        if value is None:
+            continue
+        if config.train:
+            raise ValueError(f"test_{attr} is for evaluation only; set train=False")
+        if not hasattr(getattr(module, "encoder", None), attr):
+            raise ValueError(f"test_{attr} requires a Transformer encoder")
+        log.info(f"Overriding encoder.{attr} = {value} for evaluation")
+        setattr(module.encoder, attr, value)
+
     # Instantiate LightningDataModule
     log.info(f"Instantiating LightningDataModule {config.datamodule}")
     datamodule = instantiate(

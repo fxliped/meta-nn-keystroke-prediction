@@ -14,6 +14,8 @@ num_workers: 4  # Number of workers for dataloading
 train: True  # Whether to train or only run validation and test
 checkpoint: null  # Optional path to checkpoint file
 num_train_sessions: null  # Use only the first k training sessions (null = all 16)
+test_max_chunk: null  # Eval only: Transformer chunk length in frames (125 frames = 1 s)
+test_chunk_context: null  # Eval only: Transformer chunk context in frames
 monitor_metric: val/CER
 monitor_mode: min
 
